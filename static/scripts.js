@@ -455,6 +455,45 @@ navItems.forEach(item => {
         return rows;
     }
 
+    // Combine legacy authenticated ballots with anonymous browser ballots for admin reporting.
+    // The public RPC exposes aggregate nominee counts only; no browser voter/session identifiers.
+    async function fetchCombinedAdminVotingSummary() {
+        try {
+            const [adminResult, publicResult] = await Promise.all([
+                supabase.rpc('get_admin_voting_summary'),
+                supabase.rpc('get_public_browser_voting_standings')
+            ]);
+            if (adminResult.error || !adminResult.data) throw adminResult.error || new Error('Administrator voting summary is unavailable.');
+            if (publicResult.error || !publicResult.data) throw publicResult.error || new Error('Public aggregate voting standings are unavailable.');
+
+            const summary = adminResult.data;
+            const adminCounts = Array.isArray(summary.nominee_counts) ? summary.nominee_counts : [];
+            const combinedNominees = Array.isArray(publicResult.data.nominees) ? publicResult.data.nominees : [];
+            const adminById = new Map(adminCounts.map(row => [String(row.nomination_id), Number(row.vote_count || 0)]));
+            const combinedById = new Map(combinedNominees.map(row => [String(row.nomination_id), Number(row.vote_count || 0)]));
+            const adminEligibleTotal = [...adminById.entries()].reduce((total, [id, count]) => total + (combinedById.has(id) ? count : 0), 0);
+            const combinedEligibleTotal = [...combinedById.values()].reduce((total, count) => total + count, 0);
+            const browserVoteTotal = Math.max(0, combinedEligibleTotal - adminEligibleTotal);
+            const nomineeCounts = new Map(adminCounts.map(row => [String(row.nomination_id), { ...row }]));
+            combinedNominees.forEach(row => nomineeCounts.set(String(row.nomination_id), {
+                nomination_id: row.nomination_id,
+                nominee_name: row.nominee_name,
+                category: row.category,
+                vote_count: Number(row.vote_count || 0)
+            }));
+
+            return { data: {
+                ...summary,
+                total_votes: Number(summary.total_votes || 0) + browserVoteTotal,
+                nominee_counts: [...nomineeCounts.values()],
+                browser_votes_included: true,
+                unique_voters_authenticated_only: true
+            }, error: null };
+        } catch (error) {
+            return { data: null, error };
+        }
+    }
+
     // helper to load overview data
     async function loadOverview() {
         contentArea.innerHTML = await getViewMarkup('overview');
@@ -467,13 +506,21 @@ navItems.forEach(item => {
                 supabase.from('categories').select('id', {count:'exact',head:true}),
                 supabase.from('nominations').select('id', {count:'exact',head:true}).eq('status','verified'),
                 supabase.from('nominations').select('id', {count:'exact',head:true}).eq('status','pending'),
-                supabase.from('settings').select('key,value').eq('key','voting_open').maybeSingle()
+                supabase.from('settings').select('key,value').in('key',['voting_open','voting_start_time','voting_close_time','voting_control_mode'])
             ]);
             const failed=[n,c,verified,pending,setting].find(result=>result.error); if(failed)throw failed.error;
             setText('stat-total-nominations',n.count??0); setText('stat-categories',c.count??0);
             // Count pending records by their actual status; do not infer them as total minus verified.
             setText('stat-verified',verified.count??0); setText('stat-pending',pending.count??0);
-            const open=String(setting.data?.value).toLowerCase()==='true';
+            const settingMap = new Map((setting.data || []).map(item => [item.key, item.value]));
+            const enabled = String(settingMap.get('voting_open')).toLowerCase() === 'true';
+            const mode = settingMap.get('voting_control_mode') === 'scheduled' ? 'scheduled' : 'manual';
+            const starts = Date.parse(settingMap.get('voting_start_time') || '');
+            const closes = Date.parse(settingMap.get('voting_close_time') || '');
+            const validSchedule = Number.isFinite(starts) && Number.isFinite(closes) && starts < closes;
+            const open = mode === 'scheduled'
+                ? enabled && validSchedule && Date.now() >= starts && Date.now() < closes
+                : enabled;
             setText('stat-voting-status',open?'Open':'Closed'); setText('portal-status',open?'Open':'Closed');
             setText('db-status','Connected');
         } catch(error) {
@@ -482,11 +529,10 @@ navItems.forEach(item => {
             setText('db-status','Connection error'); setText('portal-status','Unavailable');
         }
         try {
-            const {count,error}=await supabase.from('votes').select('id',{count:'exact',head:true});
-            if(error)throw error;
-            setText('stat-votes',count??0);
+            const summary = await fetchCombinedAdminVotingSummary();
+            setText('stat-votes', Number(summary.data?.total_votes || 0).toLocaleString());
         } catch(error) {
-            console.warn('Vote count is unavailable under current Supabase permissions',error);
+            console.warn('Combined vote count is unavailable under current administrator permissions',error);
             setText('stat-votes','Restricted');
         }
         setText('backup-time','Not available'); setText('last-sync','Not available');
@@ -898,7 +944,7 @@ async function loadResults() {
                 .select('id, nominee_name, category, status, ready_for_voting')
                 .eq('ready_for_voting', true)),
             fetchAllRows(() => supabase.from('categories').select('name')),
-            supabase.rpc('get_admin_voting_summary')
+            fetchCombinedAdminVotingSummary()
         ]);
         if (summaryResult.error || !summaryResult.data) {
             throw new Error('Global vote totals are unavailable. The administrator-only voting summary must be deployed before rankings can be calculated.');
@@ -1173,31 +1219,39 @@ async function loadVoting() {
         })
         : 'Not set';
 
-    const renderStatus = (isOpen, startAt, closeAt) => {
-        const validWindow = startAt && closeAt && Number.isFinite(Date.parse(startAt)) &&
-            Number.isFinite(Date.parse(closeAt)) && Date.parse(startAt) < Date.parse(closeAt) &&
-            Date.parse(closeAt) > Date.now();
+    const renderStatus = (isEnabled, startAt, closeAt, controlMode) => {
+        const hasSchedule = startAt && closeAt && Number.isFinite(Date.parse(startAt)) &&
+            Number.isFinite(Date.parse(closeAt)) && Date.parse(startAt) < Date.parse(closeAt);
         const now = Date.now();
-        const beforeStart = validWindow && now < Date.parse(startAt);
-        const afterClose = validWindow && now >= Date.parse(closeAt);
-        if (statusBadge) statusBadge.textContent = isOpen ? 'Voting Enabled' : 'Voting Closed';
+        const beforeStart = hasSchedule && now < Date.parse(startAt);
+        const afterClose = hasSchedule && now >= Date.parse(closeAt);
+        const effectiveOpen = controlMode === 'scheduled'
+            ? Boolean(isEnabled && hasSchedule && !beforeStart && !afterClose)
+            : Boolean(isEnabled);
+        if (statusBadge) statusBadge.textContent = effectiveOpen ? 'Voting Open' : 'Voting Closed';
         if (banner) {
-            banner.style.borderLeftColor = isOpen ? '#16a34a' : '#ef4444';
-            banner.setAttribute('aria-label', isOpen ? 'Manual voting switch: ON' : 'Manual voting switch: OFF');
+            banner.style.borderLeftColor = effectiveOpen ? '#16a34a' : '#ef4444';
+            banner.setAttribute('aria-label', controlMode === 'scheduled' ? 'Scheduled voting control' : 'Manual voting control');
         }
         if (bannerText) {
-            if (!validWindow) bannerText.textContent = 'Voting is blocked until valid opening and closing times are saved. Configure the schedule, then enable the manual voting switch.';
-            else if (!isOpen) bannerText.textContent = 'The manual voting switch is OFF. Public voting remains closed.';
-            else if (beforeStart) bannerText.textContent = 'The manual switch is ON, but the database will block ballots until the scheduled opening time.';
-            else if (afterClose) bannerText.textContent = 'The scheduled closing time has passed. The database blocks new ballots even if the manual switch remains ON. Turn the switch OFF.';
-            else bannerText.textContent = 'Voting is enabled and within its scheduled window. Authenticated voters may cast one ballot per category for eligible nominees.';
+            if (controlMode === 'scheduled') {
+                if (!hasSchedule) bannerText.textContent = 'Scheduled mode has no valid schedule. Use Open Voting to open manually, or save a schedule.';
+                else if (!isEnabled) bannerText.textContent = 'Scheduled voting is disabled. Use Open Voting for an immediate manual opening.';
+                else if (beforeStart) bannerText.textContent = 'Scheduled voting is enabled and will open automatically at ' + formatLocal(startAt) + '.';
+                else if (afterClose) bannerText.textContent = 'The scheduled voting window has ended. Voting is closed.';
+                else bannerText.textContent = 'Scheduled voting is open. It will close automatically at ' + formatLocal(closeAt) + '.';
+            } else {
+                bannerText.textContent = effectiveOpen
+                    ? 'Voting is open manually. It will remain open until an administrator closes it or saves a schedule.'
+                    : 'Voting is closed manually. Open Voting works even when no schedule is configured.';
+            }
         }
-        if (openButton) openButton.disabled = isOpen || !validWindow;
-        if (closeButton) closeButton.disabled = !isOpen;
+        if (openButton) openButton.disabled = effectiveOpen;
+        if (closeButton) closeButton.disabled = !effectiveOpen;
         const timer = get('voting-timer');
         if (timer) {
             timer.textContent = formatLocal(closeAt);
-            timer.title = 'Scheduled closing time. The database enforces the opening and closing timestamps on every vote.';
+            timer.title = controlMode === 'scheduled' ? 'Scheduled closing time.' : 'Informational schedule closing time; manual mode is controlled by the Open and Close buttons.';
         }
         const startDisplay = get('voting-start-display');
         const closeDisplay = get('voting-close-display');
@@ -1211,7 +1265,7 @@ async function loadVoting() {
     try {
         const { data: settings, error } = await supabase.from('settings')
             .select('key,value')
-            .in('key', ['voting_open', 'voting_start_time', 'voting_close_time']);
+            .in('key', ['voting_open', 'voting_start_time', 'voting_close_time', 'voting_control_mode']);
         if (error) throw error;
         const settingMap = new Map((settings || []).map(item => [item.key, item.value]));
         for (const key of ['voting_open', 'voting_start_time', 'voting_close_time']) {
@@ -1221,9 +1275,10 @@ async function loadVoting() {
         let isOpen = String(settingMap.get('voting_open')).toLowerCase() === 'true';
         let startAt = settingMap.get('voting_start_time') || '';
         let closeAt = settingMap.get('voting_close_time') || '';
+        let controlMode = settingMap.get('voting_control_mode') === 'scheduled' ? 'scheduled' : 'manual';
         if (startTimeInput) startTimeInput.value = toLocalInputValue(startAt);
         if (closeTimeInput) closeTimeInput.value = toLocalInputValue(closeAt);
-        renderStatus(isOpen, startAt, closeAt);
+        renderStatus(isOpen, startAt, closeAt, controlMode);
 
         const updateSetting = async (key, value) => {
             const { data, error: updateError } = await supabase.from('settings')
@@ -1237,30 +1292,36 @@ async function loadVoting() {
         };
 
         const setVoting = async nextOpen => {
-            if (nextOpen && (!startAt || !closeAt || !Number.isFinite(Date.parse(startAt)) ||
-                !Number.isFinite(Date.parse(closeAt)) || Date.parse(startAt) >= Date.parse(closeAt))) {
-                window.alert('Save a valid voting schedule before enabling voting.');
-                return;
-            }
             if (!window.confirm(nextOpen
-                ? 'Enable the manual voting switch? The database will still block ballots outside the saved schedule.'
+                ? 'Open public voting immediately? This manual opening works even when no schedule is configured.'
                 : 'Close public voting now? New ballots will be blocked immediately.')) return;
             [openButton, closeButton].forEach(button => { if (button) button.disabled = true; });
             if (bannerText) bannerText.textContent = nextOpen ? 'Enabling voting…' : 'Closing voting…';
             try {
-                await updateSetting('voting_open', nextOpen ? 'true' : 'false');
+                if (nextOpen) {
+                    await updateSetting('voting_control_mode', 'manual');
+                    await updateSetting('voting_open', 'true');
+                } else {
+                    // Close first while any scheduled mode is still active, avoiding an open gap.
+                    await updateSetting('voting_open', 'false');
+                    await updateSetting('voting_control_mode', 'manual');
+                }
+                controlMode = 'manual';
                 isOpen = nextOpen;
-                renderStatus(isOpen, startAt, closeAt);
+                renderStatus(isOpen, startAt, closeAt, controlMode);
             } catch (updateError) {
                 console.error('Voting control update failed:', updateError);
                 if (bannerText) bannerText.textContent = 'Voting status was not changed. Check administrator permissions.';
                 window.alert('Could not update voting. No setting was changed.');
-                renderStatus(isOpen, startAt, closeAt);
+                renderStatus(isOpen, startAt, closeAt, controlMode);
             }
         };
 
         if (openButton) openButton.onclick = () => setVoting(true);
         if (closeButton) closeButton.onclick = () => setVoting(false);
+        // Keep the dashboard status in sync as scheduled start/end times pass.
+        if (window.__votingStatusRefreshInterval) clearInterval(window.__votingStatusRefreshInterval);
+        window.__votingStatusRefreshInterval = setInterval(() => renderStatus(isOpen, startAt, closeAt, controlMode), 1000);
 
         if (scheduleButton) {
             scheduleButton.disabled = false;
@@ -1281,14 +1342,16 @@ async function loadVoting() {
                 }
                 scheduleButton.disabled = true;
                 try {
-                    if (isOpen) {
-                        await updateSetting('voting_open', 'false');
-                        isOpen = false;
-                    }
+                    await updateSetting('voting_open', 'false');
+                    isOpen = false;
                     startAt = await updateSetting('voting_start_time', nextStart);
                     closeAt = await updateSetting('voting_close_time', nextClose);
-                    renderStatus(isOpen, startAt, closeAt);
-                    window.alert('Voting schedule saved. Voting remains closed until you explicitly enable the manual switch.');
+                    await updateSetting('voting_control_mode', 'scheduled');
+                    await updateSetting('voting_open', 'true');
+                    isOpen = true;
+                    controlMode = 'scheduled';
+                    renderStatus(isOpen, startAt, closeAt, controlMode);
+                    window.alert('Voting schedule saved. Voting will open and close automatically at the scheduled times.');
                 } catch (updateError) {
                     console.error('Voting schedule update failed:', updateError);
                     window.alert('The schedule could not be fully saved. The manual voting switch has been left OFF; review the saved values and try again.');
@@ -1298,7 +1361,7 @@ async function loadVoting() {
                     } catch (closeError) {
                         console.error('Could not confirm voting is closed after schedule update failure:', closeError);
                     }
-                    renderStatus(isOpen, startAt, closeAt);
+                    renderStatus(isOpen, startAt, closeAt, controlMode);
                 } finally {
                     scheduleButton.disabled = false;
                 }
@@ -1307,14 +1370,17 @@ async function loadVoting() {
 
         // Use only the administrator-gated aggregate RPC. Never read vote_details or
         // treat the current voter's RLS-filtered rows as global totals.
-        const { data: summary, error: summaryError } = await supabase.rpc('get_admin_voting_summary');
+        const { data: summary, error: summaryError } = await fetchCombinedAdminVotingSummary();
         if (summaryError || !summary) {
             console.warn('Admin voting summary is not available:', summaryError);
             setStatsRestricted();
         } else {
             if (totalVotesEl) totalVotesEl.textContent = Number(summary.total_votes || 0).toLocaleString();
             if (todayVotesEl) todayVotesEl.textContent = Number(summary.votes_today || 0).toLocaleString();
-            if (uniqueVotersEl) uniqueVotersEl.textContent = Number(summary.unique_voters || 0).toLocaleString();
+            if (uniqueVotersEl) {
+                uniqueVotersEl.textContent = Number(summary.unique_voters || 0).toLocaleString();
+                uniqueVotersEl.title = 'Authenticated voter accounts only. Anonymous browser sessions are not verified unique people.';
+            }
 
             if (nomineeBody) {
                 const counts = Array.isArray(summary.nominee_counts) ? summary.nominee_counts : [];
@@ -2502,8 +2568,12 @@ function showMultipleNominations() {
     }
 
     const groupsMap = new Map();
+    const rowsById = new Map(rows.map(record => [Number(record.id), record]));
     rows.forEach(nomination => {
-        const display = String(nomination.nominee_name || '').trim() || 'Unnamed nominee';
+        const linkedPrimary = nomination.merged_into_id
+            ? rowsById.get(Number(nomination.merged_into_id))
+            : null;
+        const display = String(linkedPrimary?.nominee_name || nomination.nominee_name || '').trim() || 'Unnamed nominee';
         const key = normalizeNomineeName(display) || '__unnamed__';
         if (!groupsMap.has(key)) {
             groupsMap.set(key, { display, records: [] });
@@ -2604,7 +2674,7 @@ function showNomineeGroupDetail(groupIndex) {
                         <tbody>${recordRows}</tbody>
                     </table>
                 </div>
-                <button class="btn-primary execute-nomination-merge-btn" data-category-index="${categoryIndex}" style="margin-top:10px;" disabled title="Database migration has not been applied.">Merge disabled — database migration pending</button>
+                <button class="btn-primary execute-nomination-merge-btn" data-category-index="${categoryIndex}" style="margin-top:10px;" ${records.filter(record => !record.merged_into_id).length < 2 ? 'disabled' : ''}>Review and merge selected records</button>
             </section>`;
     }).join('');
 
@@ -2824,23 +2894,56 @@ if (e.target.classList.contains('view-nominee-finalist') || e.target.closest('.v
     return;
 }
 
+        // Merge only explicitly selected records from the Multiple Nomination Tracking detail popup.
+        if (e.target.closest('.execute-nomination-merge-btn')) {
+            const button = e.target.closest('.execute-nomination-merge-btn');
+            const categoryIndex = button.dataset.categoryIndex;
+            const primary = document.querySelector('input[name="merge-primary-' + categoryIndex + '"]:checked');
+            const duplicates = Array.from(document.querySelectorAll('.merge-source-record[data-category-index="' + categoryIndex + '"]:checked'))
+                .map(input => Number(input.value))
+                .filter(Number.isInteger);
+            const primaryId = Number(primary?.value);
+            if (!Number.isInteger(primaryId)) {
+                alert('Choose the primary nomination record first.');
+                return;
+            }
+            if (!duplicates.length || duplicates.includes(primaryId)) {
+                alert('Select at least one different duplicate record to merge.');
+                return;
+            }
+            if (!confirm('Link ' + duplicates.length + ' selected nomination record(s) to primary record #' + primaryId + '? Original nomination records and their details will be retained.')) return;
+            button.disabled = true;
+            button.textContent = 'Merging…';
+            try {
+                const { data, error } = await supabase.rpc('merge_nomination_records', {
+                    p_primary_id: primaryId,
+                    p_duplicate_ids: duplicates
+                });
+                if (error) throw error;
+                if (Number(data) !== duplicates.length) throw new Error('The database did not confirm every selected record.');
+                if (typeof showToast === 'function') showToast(duplicates.length + ' nomination record(s) linked successfully.');
+                await loadNominations();
+                // Rebuild the tracking groups from the freshly fetched nomination rows.
+                // loadNominations refreshes __ALL_NOMINATIONS__, but it does not rebuild
+                // __nomineeTrackingGroups; searching that cache directly can reopen stale data.
+                showMultipleNominations();
+                const refreshedGroups = window.__nomineeTrackingGroups || [];
+                const refreshedGroupIndex = refreshedGroups.findIndex(item =>
+                    item.records.some(record => Number(record.id) === primaryId)
+                );
+                if (refreshedGroupIndex >= 0) showNomineeGroupDetail(refreshedGroupIndex);
+            } catch (error) {
+                console.error('Nomination merge failed:', error);
+                alert('The records were not merged. ' + (error.message || 'Please confirm the database merge migration has been applied.'));
+                button.disabled = false;
+                button.textContent = 'Review and merge selected records';
+            }
+            return;
+        }
+
         // Open read-only multiple-nomination tracking
         if (e.target.closest('#show-merge-suggestions-btn')) {
             showMultipleNominations();
-            return;
-        }
-
-        // Refresh the tracking groups from the latest read-only nomination fetch.
-        if (e.target.closest('.refresh-groups-btn')) {
-            await loadNominations();
-            showMultipleNominations();
-            return;
-        }
-
-        // Preview-only safety: selection can be tested, but no nomination merge can be submitted.
-        if (e.target.closest('.execute-nomination-merge-btn')) {
-            e.preventDefault();
-            alert('Merging is disabled in this preview. The database migration has not been applied or approved.');
             return;
         }
 
