@@ -21,6 +21,7 @@ create table if not exists public.nomination_merge_audit (
   undone_at timestamptz,
   undone_by uuid references auth.users(id) on delete restrict,
   undo_reason text,
+  merge_reason text,
   constraint nomination_merge_audit_undo_fields_ck check (
     (undone_at is null and undone_by is null and undo_reason is null)
     or (undone_at is not null and undone_by is not null and length(btrim(undo_reason)) >= 10)
@@ -32,7 +33,17 @@ alter table public.nomination_merge_audit
   add column if not exists undone_by uuid references auth.users(id) on delete restrict,
   add column if not exists undo_reason text;
 
-do $
+alter table public.nomination_merge_audit
+  add column if not exists merge_reason text;
+  
+update public.nomination_merge_audit
+set merge_reason = 'Legacy merge; original reason was not recorded.'
+where merge_reason is null;
+
+alter table public.nomination_merge_audit
+  alter column merge_reason set not null;
+
+do $$
 begin
   if not exists (
     select 1 from pg_catalog.pg_constraint
@@ -45,7 +56,7 @@ begin
         or (undone_at is not null and undone_by is not null and length(btrim(undo_reason)) >= 10)
       );
   end if;
-end $;
+end $$;
 
 -- Keep the audit table owned by the nominations owner so the tightly scoped
 -- SECURITY DEFINER routines can write audit rows while normal clients cannot.
@@ -61,9 +72,14 @@ alter table public.nomination_merge_audit enable row level security;
 revoke all on public.nomination_merge_audit from public, anon, authenticated;
 grant select on public.nomination_merge_audit to authenticated;
 
+-- Keep the SECURITY DEFINER authorization helper in a non-exposed schema.
+create schema if not exists private;
+revoke all on schema private from public, anon, authenticated;
+grant usage on schema private to authenticated;
+
 -- Read-only authorization helper. It answers only whether the current caller
 -- has an approved administrator role; it does not reveal profile data.
-create or replace function public.is_toyp_nomination_admin()
+create or replace function private.is_toyp_nomination_admin()
 returns boolean
 language sql
 stable
@@ -83,25 +99,19 @@ begin
   select pg_catalog.pg_get_userbyid(c.relowner) into v_owner
   from pg_catalog.pg_class c where c.oid = 'public.profiles'::regclass;
   execute pg_catalog.format(
-    'alter function public.is_toyp_nomination_admin() owner to %I', v_owner
+    'alter function private.is_toyp_nomination_admin() owner to %I', v_owner
   );
 end $$;
 
-revoke all on function public.is_toyp_nomination_admin() from public, anon;
-grant execute on function public.is_toyp_nomination_admin() to authenticated;
+revoke all on function private.is_toyp_nomination_admin() from public, anon;
+grant execute on function private.is_toyp_nomination_admin() to authenticated;
 
 drop policy if exists "TOYP administrators can read nomination merge audit"
   on public.nomination_merge_audit;
 create policy "TOYP administrators can read nomination merge audit"
   on public.nomination_merge_audit
   for select to authenticated
-  using ((select public.is_toyp_nomination_admin()));
-
--- The dashboard may read only the signed-in user's own profile role.
-drop policy if exists "Users can read own TOYP profile" on public.profiles;
-create policy "Users can read own TOYP profile"
-  on public.profiles for select to authenticated
-  using (id = (select auth.uid()));
+  using ((select private.is_toyp_nomination_admin()));
 
 -- Block direct client writes to merged_into_id. Only the database-owner context
 -- of the two audited SECURITY DEFINER routines can change the relationship.
@@ -130,9 +140,12 @@ create trigger nominations_guard_merge_link
 before insert or update of merged_into_id on public.nominations
 for each row execute function public.guard_nomination_merge_link();
 
+drop function if exists public.merge_nomination_records(integer, integer[]);
+
 create or replace function public.merge_nomination_records(
   p_primary_id integer,
-  p_duplicate_ids integer[]
+  p_duplicate_ids integer[],
+  p_reason text
 )
 returns integer
 language plpgsql
@@ -147,8 +160,12 @@ declare
   v_updated integer;
   v_previous_state jsonb;
 begin
-  if v_actor is null or not public.is_toyp_nomination_admin() then
+  if v_actor is null or not private.is_toyp_nomination_admin() then
     raise exception 'Not authorised to merge nomination records' using errcode = '42501';
+  end if;
+
+  if p_reason is null or length(btrim(p_reason)) < 10 or length(btrim(p_reason)) > 1000 then
+    raise exception 'A merge reason of 10 to 1000 characters is required' using errcode = '22023';
   end if;
 
   if p_primary_id is null or p_duplicate_ids is null
@@ -211,9 +228,9 @@ begin
   end if;
 
   insert into public.nomination_merge_audit(
-    primary_nomination_id, duplicate_nomination_ids, previous_merge_state, performed_by
+    primary_nomination_id, duplicate_nomination_ids, previous_merge_state, performed_by, merge_reason
   ) values (
-    p_primary_id, p_duplicate_ids, coalesce(v_previous_state, '[]'::jsonb), v_actor
+    p_primary_id, p_duplicate_ids, coalesce(v_previous_state, '[]'::jsonb), v_actor, btrim(p_reason)
   );
 
   return v_updated;
@@ -236,7 +253,7 @@ declare
   v_count integer;
   v_updated integer;
 begin
-  if v_actor is null or not public.is_toyp_nomination_admin() then
+  if v_actor is null or not private.is_toyp_nomination_admin() then
     raise exception 'Not authorised to reverse nomination merges' using errcode = '42501';
   end if;
   if p_audit_id is null or p_reason is null or length(btrim(p_reason)) < 10 then
@@ -284,7 +301,6 @@ begin
   if exists (
     select 1 from public.nomination_merge_audit later
     where later.id <> v_audit.id
-      and later.performed_at >= v_audit.performed_at
       and (
         later.primary_nomination_id = any(v_involved)
         or later.duplicate_nomination_ids && v_involved
@@ -322,7 +338,7 @@ begin
   select pg_catalog.pg_get_userbyid(c.relowner) into v_audit_owner
   from pg_catalog.pg_class c where c.oid = 'public.nomination_merge_audit'::regclass;
   execute pg_catalog.format(
-    'alter function public.merge_nomination_records(integer, integer[]) owner to %I',
+    'alter function public.merge_nomination_records(integer, integer[], text) owner to %I',
     v_nominations_owner
   );
   execute pg_catalog.format(
@@ -331,9 +347,9 @@ begin
   );
 end $$;
 
-revoke all on function public.merge_nomination_records(integer, integer[]) from public, anon;
-revoke all on function public.undo_nomination_merge(bigint, text) from public, anon;
-grant execute on function public.merge_nomination_records(integer, integer[]) to authenticated;
+revoke all on function public.merge_nomination_records(integer, integer[], text) from public, anon, authenticated;
+revoke all on function public.undo_nomination_merge(bigint, text) from public, anon, authenticated;
+grant execute on function public.merge_nomination_records(integer, integer[], text) to authenticated;
 grant execute on function public.undo_nomination_merge(bigint, text) to authenticated;
 
 -- Explicitly no DELETE policy/grant on audit; merge history is append-only except
