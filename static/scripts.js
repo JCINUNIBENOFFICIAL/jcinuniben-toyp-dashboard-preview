@@ -7,9 +7,9 @@
 // 1. SYSTEM STATE & SECURITY (Requirement 2)
 // At the very beginning (after imports)
 const currentUser = {
-    name: "Admin User",
-    role: localStorage.getItem('activeUserRole') || 'super-admin',
-    isAuthenticated: true
+    name: '',
+    role: 'unauthorized',
+    isAuthenticated: false
 };
 
 
@@ -305,10 +305,37 @@ document.addEventListener('DOMContentLoaded', async () => {
         window.location.replace('index.html');
         return;
     }
-    const { data: { user } } = await supabase.auth.getUser();
-    if (!user) {
-        window.location.href = 'index.html';
+    const { data: { user }, error: userError } = await supabase.auth.getUser();
+    if (userError || !user) {
+        await supabase.auth.signOut();
+        window.location.replace('index.html');
+        return;
     }
+    // Browser role flags are display-only. The database independently checks
+    // public.profiles.role for every privileged merge/undo RPC.
+    const { data: profile, error: profileError } = await supabase
+        .from('profiles')
+        .select('role, full_name')
+        .eq('id', user.id)
+        .maybeSingle();
+    if (profileError || !profile || !['admin', 'super-admin'].includes(profile.role)) {
+        await supabase.auth.signOut();
+        window.location.replace('index.html');
+        return;
+    }
+    currentUser.name = profile.full_name || user.email || 'Administrator';
+    currentUser.role = profile.role;
+    currentUser.isAuthenticated = true;
+    const roleBadge = document.querySelector('.admin-profile .role-badge');
+    const userName = document.querySelector('.admin-profile .user-name');
+    if (roleBadge) roleBadge.textContent = profile.role === 'super-admin' ? 'Super Admin' : 'Admin';
+    if (userName) userName.textContent = currentUser.name;
+    const logoutLink = document.querySelector('.nav-item.logout');
+    if (logoutLink) logoutLink.addEventListener('click', async (event) => {
+        event.preventDefault();
+        await supabase.auth.signOut();
+        window.location.replace('index.html');
+    });
     const contentArea = document.getElementById('content-area');
     const navItems = document.querySelectorAll('.nav-item');
     const modal = document.getElementById('detailsModal');
@@ -346,6 +373,19 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (e.target.closest('#edit-finalist-profile-btn, #save-finalist-details-btn, .manual-merge-btn, #execute-manual-merge-btn, .merge-group-btn, .remove-variant-btn')) {
             e.preventDefault();
             alert('Merge and bulk nominee identity edits are disabled. Original nomination records must remain unchanged.');
+            return;
+        }
+        const reviewPair = e.target.closest('.open-nominee-group-btn');
+        if (reviewPair) {
+            showNomineeGroupDetail(Number(reviewPair.dataset.group));
+            return;
+        }
+        if (e.target.closest('.back-to-groups-btn, .refresh-groups-btn')) {
+            showMultipleNominations();
+            return;
+        }
+        if (e.target.closest('.close-modal')) {
+            document.getElementById('detailsModal').style.display = 'none';
             return;
         }
         const banner = document.getElementById('voting-banner');
