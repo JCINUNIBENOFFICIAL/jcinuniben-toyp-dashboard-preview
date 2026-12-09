@@ -12,6 +12,24 @@ const currentUser = {
     isAuthenticated: false
 };
 
+// Capture-phase protection executes before legacy element-level click handlers.
+// Review-only mode remains in force until the audited database migration is
+// explicitly approved and activated on the intended Supabase project.
+document.addEventListener('click', (event) => {
+    const target = event.target instanceof Element ? event.target : null;
+    const blocked = target?.closest(
+        '#edit-finalist-profile-btn, #save-finalist-details-btn, ' +
+        '.manual-merge-btn, #execute-manual-merge-btn, .merge-group-btn, .remove-variant-btn, ' +
+        '.execute-nomination-merge-btn, .undo-nomination-merge-btn'
+    );
+    if (!blocked) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
+    alert('Merge and bulk nominee identity changes are disabled. Duplicate suggestions remain review-only until the audited database migration is approved and activated.');
+}, true);
+
+
 
 // Import Supabase client (requires `static/config.js` to set window.SUPABASE_URL and window.SUPABASE_ANON_KEY)
 import { supabase } from './supabase-client.js';
@@ -114,10 +132,14 @@ const getViewMarkup = async (viewKey) => {
  */
 function applySecurityRoles() {
     const badge = document.querySelector('.role-badge');
-    if (badge) {
-        badge.textContent = 'Super Admin';
-        badge.className = 'role-badge super-admin';
+    if (!badge) return;
+    if (!currentUser.isAuthenticated || !['admin', 'super-admin'].includes(currentUser.role)) {
+        badge.textContent = 'Unauthorized';
+        badge.className = 'role-badge unauthorized';
+        return;
     }
+    badge.textContent = currentUser.role === 'super-admin' ? 'Super Admin' : 'Admin';
+    badge.className = 'role-badge ' + (currentUser.role === 'super-admin' ? 'super-admin' : 'admin');
 }
 
 /**
@@ -300,29 +322,26 @@ function openDossierModal() {
 // 4. CORE CONTROLLER
 document.addEventListener('DOMContentLoaded', async () => {
     // Require a real Supabase session before loading admin data.
-    const { data: { session }, error: sessionError } = await supabase.auth.getSession();
-    if (sessionError || !session) {
+    const { data: { session: activeSession }, error: sessionError } = await supabase.auth.getSession();
+    if (sessionError || !activeSession) {
         window.location.replace('index.html');
         return;
     }
-    const { data: { user }, error: userError } = await supabase.auth.getUser();
-    if (userError || !user) {
+    let authorization;
+    try {
+        const response = await fetch('/api/admin/authorize', {
+            method: 'POST',
+            headers: { Authorization: 'Bearer ' + activeSession.access_token }
+        });
+        authorization = await response.json();
+        if (!response.ok || !authorization.success) throw new Error(authorization.error || 'Administrator access denied.');
+    } catch (authError) {
         await supabase.auth.signOut();
         window.location.replace('index.html');
         return;
     }
-    // Browser role flags are display-only. The database independently checks
-    // public.profiles.role for every privileged merge/undo RPC.
-    const { data: profile, error: profileError } = await supabase
-        .from('profiles')
-        .select('role, full_name')
-        .eq('id', user.id)
-        .maybeSingle();
-    if (profileError || !profile || !['admin', 'super-admin'].includes(profile.role)) {
-        await supabase.auth.signOut();
-        window.location.replace('index.html');
-        return;
-    }
+    const user = { email: authorization.user.email };
+    const profile = authorization.profile;
     currentUser.name = profile.full_name || user.email || 'Administrator';
     currentUser.role = profile.role;
     currentUser.isAuthenticated = true;
@@ -2647,8 +2666,12 @@ function buildPotentialDuplicatePairs(rows) {
         categoryRows.forEach((record, index) => {
             const name = normalizeNomineeName(record.nominee_name);
             const tokens = new Set(name.split(' ').filter(token => token.length > 1));
-            const keys = new Set(['initial:' + (name[0] || '')]);
-            tokens.forEach(token => keys.add('token:' + token));
+            // Avoid broad first-letter buckets: they create noisy, quadratic
+            // candidate sets for common initials. Use name prefixes and meaningful tokens.
+            if (name.length >= 4) keys.add('prefix:' + name.slice(0, 4));
+            tokens.forEach(token => {
+                if (token.length >= 3) keys.add('token:' + token);
+            });
             const email = normalizeNomineeEmail(record);
             if (email) keys.add('email:' + email);
             normalizeNomineePhone(record).forEach(phone => keys.add('phone:' + phone));
@@ -2719,13 +2742,72 @@ function showMultipleNominations() {
     document.getElementById('modal-data').innerHTML = html;
     document.getElementById('detailsModal').style.display = 'flex';
 }
-function showNomineeGroupDetail(groupIndex) {
+async function getAdminAccessToken() {
+    const { data: { session }, error } = await supabase.auth.getSession();
+    if (error || !session?.access_token) throw new Error('Your administrator session has expired. Please sign in again.');
+    return session.access_token;
+}
+async function adminMergeRequest(method, body) {
+    const token = await getAdminAccessToken();
+    const response = await fetch('/api/admin/nomination-merges', {
+        method,
+        headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + token
+        },
+        body: body ? JSON.stringify(body) : undefined
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok || !result.success) throw new Error(result.error || 'The merge request could not be completed.');
+    return result;
+}
+async function showNominationMergeHistory() {
+    document.getElementById('modal-title').textContent = 'Nomination Merge History';
+    document.getElementById('modal-subtitle').textContent = 'Audited administrator actions';
+    document.getElementById('modal-data').innerHTML = '<p>Loading merge history…</p>';
+    document.getElementById('detailsModal').style.display = 'flex';
+    try {
+        const result = await adminMergeRequest('GET');
+        if (!result.ready) {
+            document.getElementById('modal-data').innerHTML =
+                '<p style="padding:14px;background:var(--bg-slate);border-radius:8px;">' +
+                escapeHTML(result.message || 'The merge migration is not active.') +
+                ' No merge or reversal action is available until the database migration is installed.</p>';
+            return;
+        }
+        const rows = result.data || [];
+        document.getElementById('modal-data').innerHTML = rows.length ? rows.map(item =>
+            '<div style="border:1px solid var(--border-color);border-radius:8px;padding:12px;margin-bottom:10px;">' +
+            '<strong>Merge #' + escapeHTML(item.id) + '</strong> · Primary #' + escapeHTML(item.primary_nomination_id) +
+            '<div style="font-size:12px;color:var(--text-muted);margin-top:5px;">Duplicates: ' +
+            escapeHTML((item.duplicate_nomination_ids || []).join(', ')) + '</div>' +
+            '<div style="font-size:12px;margin-top:5px;">Reason: ' + escapeHTML(item.merge_reason || 'Not recorded') + '</div>' +
+            '<div style="font-size:12px;color:var(--text-muted);margin-top:5px;">' +
+            escapeHTML(item.performed_at ? new Date(item.performed_at).toLocaleString() : '') +
+            (item.undone_at ? ' · Reversed ' + escapeHTML(new Date(item.undone_at).toLocaleString()) +
+                ' · ' + escapeHTML(item.undo_reason || '') : '') + '</div>' +
+            (item.undone_at ? '' :
+                '<div style="margin-top:10px;"><input class="undo-merge-reason" data-audit-id="' + escapeHTML(item.id) +
+                '" placeholder="Reason for reversal (at least 10 characters)" style="width:100%;padding:9px;border:1px solid var(--border-color);border-radius:6px;">' +
+                '<button class="btn-secondary undo-nomination-merge-btn" data-audit-id="' + escapeHTML(item.id) +
+                '" style="margin-top:8px;">Reverse this merge</button></div>') +
+            '</div>').join('') : '<p>No merge actions have been recorded.</p>';
+    } catch (error) {
+        document.getElementById('modal-data').innerHTML =
+            '<p style="color:#b45309;">' + escapeHTML(error.message) + '</p>';
+    }
+}
+async function showNomineeGroupDetail(groupIndex) {
     const group = (window.__nomineeTrackingGroups || [])[Number(groupIndex)];
     if (!group) return;
-    const rows = (group.records || []).map(record => {
+    const records = group.records || [];
+    const rows = records.map(record => {
         const date = record.created_at ? new Date(record.created_at).toLocaleString() : 'Date unavailable';
         const phones = normalizeNomineePhone(record);
-        return '<tr><td style="padding:10px;border-bottom:1px solid var(--bg-slate);">' + escapeHTML(record.id) + '</td>' +
+        return '<tr>' +
+            '<td style="padding:10px;border-bottom:1px solid var(--bg-slate);"><input type="radio" name="merge-primary-choice" value="' + escapeHTML(record.id) + '" aria-label="Choose as primary"></td>' +
+            '<td style="padding:10px;border-bottom:1px solid var(--bg-slate);"><input type="checkbox" class="merge-duplicate-choice" value="' + escapeHTML(record.id) + '" aria-label="Select as duplicate"></td>' +
+            '<td style="padding:10px;border-bottom:1px solid var(--bg-slate);">' + escapeHTML(record.id) + '</td>' +
             '<td style="padding:10px;border-bottom:1px solid var(--bg-slate);">' + escapeHTML(record.nominee_name || '—') + '</td>' +
             '<td style="padding:10px;border-bottom:1px solid var(--bg-slate);">' + escapeHTML(normalizeNomineeEmail(record) || '—') + '</td>' +
             '<td style="padding:10px;border-bottom:1px solid var(--bg-slate);">' + escapeHTML(phones.join(', ') || '—') + '</td>' +
@@ -2735,17 +2817,37 @@ function showNomineeGroupDetail(groupIndex) {
     document.getElementById('modal-title').textContent = 'Review potential duplicate';
     document.getElementById('modal-subtitle').textContent = 'Category: ' + (group.category || 'Unspecified');
     document.getElementById('modal-data').innerHTML =
-        '<button class="view-btn back-to-groups-btn" style="margin-bottom:12px;"><i class="bx bx-arrow-back"></i> Back to suggestions</button>' +
+        '<button class="view-btn back-to-groups-btn" style="margin-bottom:12px;">← Back to suggestions</button>' +
+        '<button class="btn-secondary merge-history-btn" style="margin:0 0 12px 8px;">View merge history</button>' +
         '<div style="padding:12px;background:var(--bg-slate);border-radius:8px;margin-bottom:14px;">' +
         '<strong>' + escapeHTML(group.matchConfidence || 'Suggested match') + '</strong>' +
         '<p style="font-size:12px;color:var(--text-muted);margin:8px 0 0;">' +
-        escapeHTML(group.matchReason || '') + '. This is only a suggestion. Confirm the person\'s identity using the original nomination details and supporting evidence. Similar names alone do not establish that two records belong to the same person.</p>' +
-        '<p style="font-size:12px;margin:8px 0 0;">No records have been merged or edited. The secure merge and reversal workflow will be enabled only after its database authorization and audit controls are completed.</p></div>' +
-        '<div class="table-responsive"><table style="width:100%;min-width:850px;border-collapse:collapse;text-align:left;">' +
-        '<thead><tr style="font-size:11px;color:var(--text-muted);"><th style="padding:10px;">RECORD ID</th><th style="padding:10px;">NOMINEE</th>' +
-        '<th style="padding:10px;">EMAIL</th><th style="padding:10px;">PHONE IDENTIFIERS</th><th style="padding:10px;">STATUS</th>' +
-        '<th style="padding:10px;">SUBMITTED</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
-}// Legacy merge functions are intentionally retained but are not exposed or callable from the UI.
+        escapeHTML(group.matchReason || '') + '. This is only a suggestion. Confirm identity using original nomination details and supporting evidence. Similar names alone do not establish that records belong to the same person.</p>' +
+        '<p style="font-size:12px;margin:8px 0 0;">Choose one primary record and explicitly mark the duplicate record(s). No records are changed until you confirm.</p></div>' +
+        '<div class="table-responsive"><table style="width:100%;min-width:1050px;border-collapse:collapse;text-align:left;">' +
+        '<thead><tr style="font-size:11px;color:var(--text-muted);"><th style="padding:10px;">PRIMARY</th><th style="padding:10px;">DUPLICATE</th><th style="padding:10px;">ID</th><th style="padding:10px;">NOMINEE</th>' +
+        '<th style="padding:10px;">EMAIL</th><th style="padding:10px;">PHONE</th><th style="padding:10px;">STATUS</th><th style="padding:10px;">SUBMITTED</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+        '<div style="margin-top:14px;"><label for="nomination-merge-reason" style="display:block;font-weight:600;margin-bottom:6px;">Administrator reason (required)</label>' +
+        '<textarea id="nomination-merge-reason" rows="3" maxlength="1000" placeholder="Explain the evidence used to confirm these nominations belong to the same person." style="width:100%;padding:10px;border:1px solid var(--border-color);border-radius:6px;"></textarea>' +
+        '<button class="btn-primary execute-nomination-merge-btn" disabled style="margin-top:10px;">Confirm selected merge</button>' +
+        '<p id="merge-readiness-note" style="font-size:12px;color:var(--text-muted);margin-top:8px;">Checking database migration readiness…</p></div>';
+    document.getElementById('detailsModal').style.display = 'flex';
+    const mergeButton = document.querySelector('.execute-nomination-merge-btn');
+    try {
+        const readiness = await adminMergeRequest('GET');
+        if (!readiness.ready) {
+            document.getElementById('merge-readiness-note').textContent =
+                readiness.message || 'The database migration is not installed. Merge remains disabled.';
+        } else {
+            document.getElementById('merge-readiness-note').textContent =
+                'Database migration is available. Review each record carefully before confirming.';
+            mergeButton.disabled = false;
+        }
+    } catch (error) {
+        document.getElementById('merge-readiness-note').textContent = error.message;
+    }
+}
+// Legacy merge functions are intentionally retained but are not exposed or callable from the UI.
     // Helper to generate CSV (placed outside, e.g., after loadNominations)
     function exportCSV(items, exportType = 'nominations') {
         const headers = ['id', 'nominee_name', 'nominee_email', 'nominator_email', 'category', 'faculty', 'department', 'level', 'status', 'whatsapp_contact', 'reason', 'created_at'];
@@ -2950,49 +3052,62 @@ if (e.target.classList.contains('view-nominee-finalist') || e.target.closest('.v
     return;
 }
 
-        // Merge only explicitly selected records from the Multiple Nomination Tracking detail popup.
+        // Administrator-confirmed nomination merge. This calls the protected API and audited RPC.
         if (e.target.closest('.execute-nomination-merge-btn')) {
             const button = e.target.closest('.execute-nomination-merge-btn');
-            const categoryIndex = button.dataset.categoryIndex;
-            const primary = document.querySelector('input[name="merge-primary-' + categoryIndex + '"]:checked');
-            const duplicates = Array.from(document.querySelectorAll('.merge-source-record[data-category-index="' + categoryIndex + '"]:checked'))
-                .map(input => Number(input.value))
-                .filter(Number.isInteger);
+            const primary = document.querySelector('input[name="merge-primary-choice"]:checked');
+            const duplicateIds = Array.from(document.querySelectorAll('.merge-duplicate-choice:checked'))
+                .map(input => Number(input.value));
             const primaryId = Number(primary?.value);
-            if (!Number.isInteger(primaryId)) {
-                alert('Choose the primary nomination record first.');
+            const reason = document.getElementById('nomination-merge-reason')?.value.trim() || '';
+            if (!Number.isInteger(primaryId) || !duplicateIds.length || duplicateIds.includes(primaryId)) {
+                alert('Choose one primary record and at least one different duplicate record.');
                 return;
             }
-            if (!duplicates.length || duplicates.includes(primaryId)) {
-                alert('Select at least one different duplicate record to merge.');
+            if (reason.length < 10) {
+                alert('Please provide a meaningful merge reason of at least 10 characters.');
                 return;
             }
-            if (!confirm('Link ' + duplicates.length + ' selected nomination record(s) to primary record #' + primaryId + '? Original nomination records and their details will be retained.')) return;
+            if (!confirm('Confirm linking ' + duplicateIds.length + ' nomination record(s) to primary #' + primaryId + '? Original records and votes will be retained.')) return;
             button.disabled = true;
-            button.textContent = 'Merging…';
             try {
-                const { data, error } = await supabase.rpc('merge_nomination_records', {
-                    p_primary_id: primaryId,
-                    p_duplicate_ids: duplicates
+                const result = await adminMergeRequest('POST', {
+                    action: 'merge', primary_id: primaryId, duplicate_ids: duplicateIds, reason
                 });
-                if (error) throw error;
-                if (Number(data) !== duplicates.length) throw new Error('The database did not confirm every selected record.');
-                if (typeof showToast === 'function') showToast(duplicates.length + ' nomination record(s) linked successfully.');
+                showToast(result.merged + ' nomination record(s) linked and audited.');
                 await loadNominations();
-                // Rebuild the tracking groups from the freshly fetched nomination rows.
-                // loadNominations refreshes __ALL_NOMINATIONS__, but it does not rebuild
-                // __nomineeTrackingGroups; searching that cache directly can reopen stale data.
                 showMultipleNominations();
-                const refreshedGroups = window.__nomineeTrackingGroups || [];
-                const refreshedGroupIndex = refreshedGroups.findIndex(item =>
-                    item.records.some(record => Number(record.id) === primaryId)
-                );
-                if (refreshedGroupIndex >= 0) showNomineeGroupDetail(refreshedGroupIndex);
             } catch (error) {
-                console.error('Nomination merge failed:', error);
-                alert('The records were not merged. ' + (error.message || 'Please confirm the database merge migration has been applied.'));
+                alert('Merge was not completed: ' + error.message);
                 button.disabled = false;
-                button.textContent = 'Review and merge selected records';
+            }
+            return;
+        }
+
+        if (e.target.closest('.merge-history-btn')) {
+            await showNominationMergeHistory();
+            return;
+        }
+
+        if (e.target.closest('.undo-nomination-merge-btn')) {
+            const button = e.target.closest('.undo-nomination-merge-btn');
+            const auditId = Number(button.dataset.auditId);
+            const reasonInput = document.querySelector('.undo-merge-reason[data-audit-id="' + auditId + '"]');
+            const reason = reasonInput?.value.trim() || '';
+            if (reason.length < 10) {
+                alert('Please provide a reversal reason of at least 10 characters.');
+                return;
+            }
+            if (!confirm('Reverse merge #' + auditId + '? The database will refuse if later dependencies make reversal unsafe.')) return;
+            button.disabled = true;
+            try {
+                const result = await adminMergeRequest('POST', { action: 'undo', audit_id: auditId, reason });
+                showToast(result.reversed + ' nomination link(s) reversed.');
+                await loadNominations();
+                await showNominationMergeHistory();
+            } catch (error) {
+                alert('Reversal was not completed: ' + error.message);
+                button.disabled = false;
             }
             return;
         }
@@ -3031,164 +3146,7 @@ if (e.target.classList.contains('view-nominee-finalist') || e.target.closest('.v
             return;
         }
 
-        // ---- Open Manual Merge modal ----
-if (e.target.classList.contains('manual-merge-btn') || e.target.closest('.manual-merge-btn')) {
-    openManualMergeModal();
-    return;
-}
-
-// ---- Execute manual merge ----
-if (e.target.id === 'execute-manual-merge-btn') {
-    const sourceInput = document.getElementById('source-name-input');
-    const targetInput = document.getElementById('target-name-input');
-    if (!sourceInput || !targetInput) return;
-
-    const source = sourceInput.value.trim();
-    const target = targetInput.value.trim();
-
-    if (!source || !target) {
-        alert('Please fill in both names.');
-        return;
-    }
-    if (source === target) {
-        alert('Source and target are the same.');
-        return;
-    }
-
-    if (!confirm(`Merge ALL entries from "${source}" into "${target}"? This cannot be undone.`)) return;
-
-    const btn = document.getElementById('execute-manual-merge-btn');
-    btn.disabled = true;
-    btn.innerHTML = '<i class="bx bx-loader-alt bx-spin"></i> Merging...';
-
-    try {
-        const { error } = await supabase
-            .from('nominations')
-            .update({ nominee_name: target })
-            .eq('nominee_name', source);
-
-        if (error) throw error;
-
-        window.__mergeLogs.push({
-            success: true,
-            message: `Manual merge: "${source}" → "${target}"`
-        });
-        if (typeof showToast === 'function') showToast(`Merged "${source}" → "${target}"`);
-
-    } catch (err) {
-        console.error(err);
-        window.__mergeLogs.push({
-            success: false,
-            message: `Manual merge failed: ${err.message}`
-        });
-        if (typeof showToast === 'function') showToast(`Merge failed`, false);
-    }
-
-    await loadNominations().catch(e => console.error(e));
-    showMultipleNominations();  // return to updated list
-    return;
-}
-
-
-        // ---- Remove a variant from a merge group ----
-if (e.target.classList.contains('remove-variant-btn') || e.target.closest('.remove-variant-btn')) {
-    const btn = e.target.closest('.remove-variant-btn');
-    const groupIndex = parseInt(btn.getAttribute('data-group'), 10);
-    const nameToRemove = btn.getAttribute('data-name');
-    const groups = window.__mergeGroups || [];
-    const group = groups[groupIndex];
-    if (!group) return;
-
-    // Remove the variant from the group
-    group.variants = group.variants.filter(v => v.display !== nameToRemove);
-
-    // If no variants left, optionally remove the whole group from the list
-    if (group.variants.length === 0) {
-        // You could remove the group entirely:
-        // groups.splice(groupIndex, 1);
-        // But we'll just let the detail view show "No variants left" for now.
-    }
-
-    // Refresh the detail view
-    showNomineeGroupDetail(groupIndex);
-    return;
-}
-
-if (e.target.classList.contains('refresh-groups-btn') || e.target.closest('.refresh-groups-btn')) {
-    await loadNominations().catch(e => console.error(e));
-    showMultipleNominations();
-    return;
-}
-
-        // ---- FINALIZE & NOTIFY BUTTON ----
-        if (e.target.id === 'finalize-notify-btn') {
-            finalizeAndNotify();
-            return;
-        }
-
-        // ---- CLOSE WHATSAPP PANEL ----
-        if (e.target.id === 'close-whatsapp-panel') {
-            document.getElementById('whatsapp-panel').style.display = 'none';
-            return;
-        }
-
-        // ---- SEND WHATSAPP BUTTON (main list) ----
-        if (e.target.classList.contains('send-whatsapp-btn') || e.target.closest('.send-whatsapp-btn')) {
-            const btn = e.target.closest('.send-whatsapp-btn');
-            const name = btn.getAttribute('data-name');
-            const phones = JSON.parse(btn.getAttribute('data-phones'));
-            handleWhatsAppSend(name, phones);
-            return;
-        }
-
-        // ===== SEND INVITATIONS BUTTON =====
-if (e.target.id === 'send-invitations-btn') {
-    if (!confirm('Send invitation emails to all finalists? They will receive a link to set up their profiles.')) return;
-    
-    const btn = e.target;
-    btn.disabled = true;
-    btn.innerHTML = '<i class="bx bx-loader-alt bx-spin"></i> Sending...';
-    
-    await sendInvitationsToFinalists();
-    
-    btn.disabled = false;
-    btn.innerHTML = '<i class="bx bx-envelope"></i> Send Invitations';
-    return;
-}
-
-if (e.target.id === 'test-invite-btn') {
-        const testEmail = prompt('Enter email to test with:', 'test@example.com');
-        if (!testEmail) return;
-        
-        const testName = prompt('Enter nominee name:', 'Test Nominee');
-        if (!testName) return;
-        
-        const testCategory = prompt('Enter category:', 'Business Leadership');
-        if (!testCategory) return;
-        
-        console.log('🧪 Testing with:', { testEmail, testName, testCategory });
-        
-        const btn = e.target;
-        btn.disabled = true;
-        btn.innerHTML = '<i class="bx bx-loader-alt bx-spin"></i> Sending...';
-        
-        const result = await sendInvitationToNominee(
-            testEmail,
-            testName,
-            testCategory
-        );
-        
-        if (result.success) {
-            alert(`✅ Invitation sent to ${testEmail}\nCheck your inbox/spam folder.`);
-        } else {
-            alert(`❌ Failed: ${result.error}`);
-        }
-        
-        btn.disabled = false;
-        btn.innerHTML = '<i class="bx bx-test-tube"></i> Test Invite';
-        return;
-    }
-
+        // Legacy name-overwrite merge implementation removed; only audited RPC merge is supported.
         // ---- SEND TO SINGLE WHATSAPP NUMBER (popup) ----
         if (e.target.classList.contains('send-single-wa') || e.target.closest('.send-single-wa')) {
             const btn = e.target.closest('.send-single-wa');
@@ -3202,90 +3160,8 @@ if (e.target.id === 'test-invite-btn') {
             return;
         }
 
-    // ---- Open group detail ----
-if (e.target.classList.contains('open-group-btn') || e.target.closest('.open-group-btn')) {
-    const btn = e.target.closest('.open-group-btn');
-    const groupIndex = btn.getAttribute('data-group');
-    showMergeGroupDetail(groupIndex);
-    return;
-}
+    // Legacy direct nomination-name updates removed. Use the audited merge workflow.
 
-// ---- Back to groups list ----
-if (e.target.classList.contains('back-to-groups-btn') || e.target.closest('.back-to-groups-btn')) {
-    showMultipleNominations();
-    return;
-}
-
-// ---- Merge group (from detail view) ----
-if (e.target.classList.contains('merge-group-btn') || e.target.closest('.merge-group-btn')) {
-    const btn = e.target.closest('.merge-group-btn');
-    const groupIndex = btn.getAttribute('data-group');
-    const groups = window.__mergeGroups || [];
-    const group = groups[groupIndex];
-    if (!group) return;
-
-    // Get selected name and its IDs
-    const selectedRadio = document.querySelector('input[name="selected-name"]:checked');
-    if (!selectedRadio) {
-        alert('Please select a name.');
-        return;
-    }
-    const keepName = selectedRadio.value;
-    const keepIds = selectedRadio.getAttribute('data-ids').split(',').map(Number);
-
-    // Collect all other IDs from the group (variants + primary if not selected)
-    const allOtherIds = [];
-    const allCandidates = [group.primary, ...group.variants];
-    allCandidates.forEach(c => {
-        if (c.display !== keepName) {
-            allOtherIds.push(...c.ids);
-        }
-    });
-
-    if (allOtherIds.length === 0) {
-        alert('Nothing to merge.');
-        return;
-    }
-
-    if (!confirm(`Merge all entries into "${keepName}"? This will update ${allOtherIds.length} entries.`)) return;
-
-    // Disable merge button
-    document.querySelectorAll('.merge-group-btn').forEach(b => b.disabled = true);
-    btn.innerHTML = '<i class="bx bx-loader-alt bx-spin"></i> Merging...';
-
-    try {
-        const chunkSize = 50;
-        for (let i = 0; i < allOtherIds.length; i += chunkSize) {
-            const chunk = allOtherIds.slice(i, i + chunkSize);
-            const { error } = await supabase
-                .from('nominations')
-                .update({ nominee_name: keepName })
-                .in('id', chunk);
-            if (error) throw error;
-        }
-
-        window.__mergeLogs.push({
-            success: true,
-            message: `Merged ${allOtherIds.length} entries into "${keepName}"`
-        });
-        if (typeof showToast === 'function') showToast(`All merged into "${keepName}"`);
-
-    } catch (err) {
-        console.error(err);
-        window.__mergeLogs.push({
-            success: false,
-            message: `Merge failed: ${err.message}`
-        });
-        if (typeof showToast === 'function') showToast(`Merge failed`, false);
-    }
-
-    // Refresh data and return to main list
-    await loadNominations().catch(e => console.error(e));
-    await showMultipleNominations();
-    return;
-}
-    
-    
 
 
 });
