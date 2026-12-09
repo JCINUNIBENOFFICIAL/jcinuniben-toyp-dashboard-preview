@@ -19,8 +19,7 @@ document.addEventListener('click', (event) => {
     const target = event.target instanceof Element ? event.target : null;
     const blocked = target?.closest(
         '#edit-finalist-profile-btn, #save-finalist-details-btn, ' +
-        '.manual-merge-btn, #execute-manual-merge-btn, .merge-group-btn, .remove-variant-btn, ' +
-        '.execute-nomination-merge-btn, .undo-nomination-merge-btn'
+        '.manual-merge-btn, #execute-manual-merge-btn, .merge-group-btn, .remove-variant-btn'
     );
     if (!blocked) return;
     event.preventDefault();
