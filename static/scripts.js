@@ -2665,6 +2665,7 @@ function buildPotentialDuplicatePairs(rows) {
         const buckets = new Map();
         categoryRows.forEach((record, index) => {
             const name = normalizeNomineeName(record.nominee_name);
+            const keys = new Set();
             const tokens = new Set(name.split(' ').filter(token => token.length > 1));
             // Avoid broad first-letter buckets: they create noisy, quadratic
             // candidate sets for common initials. Use name prefixes and meaningful tokens.
