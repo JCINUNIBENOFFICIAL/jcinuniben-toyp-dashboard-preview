@@ -141,53 +141,87 @@ async function loadSettingsPage() {
     const votingToggle = root.querySelector('#settings-voting-open');
     const saveButton = root.querySelector('#save-platform-settings');
     const refreshButton = root.querySelector('#refresh-platform-settings');
+    const yearInput = root.querySelector('#settings-new-award-year');
+    const createButton = root.querySelector('#create-award-cycle');
+    const cycleName = root.querySelector('#settings-active-cycle-name');
+    const cycleStatus = root.querySelector('#settings-active-cycle-status');
+    const categoryCount = root.querySelector('#settings-cycle-category-count');
     const setStatus = (message, isError = false) => {
         if (!status) return;
         status.textContent = message;
         status.style.color = isError ? '#b91c1c' : 'var(--text-muted)';
     };
-    const setBusy = busy => [nominationToggle, votingToggle, saveButton, refreshButton]
+    const setBusy = busy => [nominationToggle, votingToggle, saveButton, refreshButton, yearInput, createButton]
         .forEach(el => { if (el) el.disabled = busy; });
     const load = async () => {
         setBusy(true);
-        setStatus('Loading platform settings…');
+        setStatus('Loading active award cycle…');
         try {
-            const { data, error } = await supabase.from('settings')
-                .select('key,value')
-                .in('key', ['nominations_open', 'voting_open', 'voting_start_time', 'voting_close_time', 'voting_control_mode']);
+            const { data: cycle, error } = await supabase.from('award_cycles')
+                .select('id,year,name,status,nominations_open,voting_open,nominations_start_at,nominations_end_at,voting_start_at,voting_end_at')
+                .eq('status', 'active').single();
             if (error) throw error;
-            const values = new Map((data || []).map(item => [item.key, item.value]));
-            if (!values.has('nominations_open') || !values.has('voting_open')) {
-                throw new Error('Required platform settings are missing. No settings were changed.');
-            }
-            nominationToggle.checked = values.get('nominations_open') === 'true';
-            votingToggle.checked = values.get('voting_open') === 'true';
-            root.querySelector('#settings-voting-start').textContent = values.get('voting_start_time') || 'Not configured';
-            root.querySelector('#settings-voting-close').textContent = values.get('voting_close_time') || 'Not configured';
-            root.querySelector('#settings-voting-mode').textContent = values.get('voting_control_mode') || 'Not configured';
-            setStatus('Settings loaded. Changes are saved only when you select Save Settings.');
+            window.__ACTIVE_AWARD_CYCLE__ = cycle;
+            window.__ACTIVE_AWARD_CYCLE_ID__ = cycle.id;
+            nominationToggle.checked = !!cycle.nominations_open;
+            votingToggle.checked = !!cycle.voting_open;
+            cycleName.textContent = cycle.name + ' (' + cycle.year + ')';
+            cycleStatus.textContent = cycle.status;
+            const { count, error: countError } = await supabase.from('award_cycle_categories')
+                .select('id', { count: 'exact', head: true }).eq('cycle_id', cycle.id);
+            if (countError) throw countError;
+            categoryCount.textContent = String(count || 0);
+            root.querySelector('#settings-voting-start').textContent = cycle.voting_start_at || 'Not configured';
+            root.querySelector('#settings-voting-close').textContent = cycle.voting_end_at || 'Not configured';
+            root.querySelector('#settings-voting-mode').textContent = cycle.voting_start_at && cycle.voting_end_at ? 'Scheduled' : 'Manual';
+            setStatus('Active award cycle loaded. Changes are saved only when you select Save Settings.');
         } catch (error) {
-            console.error('Platform settings could not be loaded:', error);
-            setStatus('Unable to load settings: ' + error.message, true);
+            console.error('Award cycle settings could not be loaded:', error);
+            setStatus('Unable to load award cycle: ' + error.message, true);
         } finally { setBusy(false); }
     };
     if (saveButton && !saveButton.dataset.bound) {
         saveButton.dataset.bound = 'true';
         saveButton.addEventListener('click', async () => {
-            if (!window.confirm('Save the nomination and voting controls? This affects the live platform immediately.')) return;
+            if (!window.__ACTIVE_AWARD_CYCLE_ID__) return setStatus('No active award cycle is loaded.', true);
+            if (!window.confirm('Save nomination and voting controls for the active award year?')) return;
             setBusy(true);
-            setStatus('Saving platform settings…');
+            setStatus('Saving active-year settings…');
             try {
-                for (const [key, value] of [['nominations_open', nominationToggle.checked], ['voting_open', votingToggle.checked]]) {
-                    const { data, error } = await supabase.from('settings')
-                        .update({ value: String(value) }).eq('key', key).select('key').maybeSingle();
-                    if (error) throw error;
-                    if (!data) throw new Error('No update was confirmed for ' + key + '. Check administrator permissions.');
-                }
-                setStatus('Settings saved successfully.');
+                const { data, error } = await supabase.from('award_cycles')
+                    .update({ nominations_open: nominationToggle.checked, voting_open: votingToggle.checked })
+                    .eq('id', window.__ACTIVE_AWARD_CYCLE_ID__).eq('status', 'active')
+                    .select('id').maybeSingle();
+                if (error) throw error;
+                if (!data) throw new Error('No active award cycle was updated. Refresh and try again.');
+                setStatus('Active-year settings saved successfully.');
             } catch (error) {
-                console.error('Platform settings save failed:', error);
-                setStatus('Settings were not fully saved: ' + error.message + '. Reload and verify each value before trying again.', true);
+                console.error('Award cycle settings save failed:', error);
+                setStatus('Settings were not saved: ' + error.message, true);
+            } finally { setBusy(false); }
+        });
+    }
+    if (createButton && !createButton.dataset.bound) {
+        createButton.dataset.bound = 'true';
+        createButton.addEventListener('click', async () => {
+            const year = Number(yearInput?.value);
+            if (!Number.isInteger(year) || year < 2000 || year > 2200) {
+                setStatus('Enter a valid award year between 2000 and 2200.', true);
+                return;
+            }
+            if (!window.confirm('Create TOYP ' + year + '? It will automatically become active, close the current cycle, and copy the current categories.')) return;
+            setBusy(true);
+            setStatus('Creating new award cycle and copying categories…');
+            try {
+                const { data, error } = await supabase.rpc('create_award_cycle', { p_year: year, p_name: 'TOYP Awards ' + year });
+                if (error) throw error;
+                if (!data) throw new Error('The database did not return the new cycle ID.');
+                yearInput.value = '';
+                await load();
+                setStatus('TOYP ' + year + ' is now active. Its categories were copied from the previous active cycle.');
+            } catch (error) {
+                console.error('Award cycle creation failed:', error);
+                setStatus('New award cycle was not created: ' + error.message, true);
             } finally { setBusy(false); }
         });
     }
