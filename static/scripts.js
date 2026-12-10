@@ -722,9 +722,9 @@ navItems.forEach(item => {
         try {
             const limit = 5;
             const [{ data: noms }, { data: vts }, { data: cats }] = await Promise.all([
-                supabase.from('nominations').select('id, nominee_name, nominator_email, created_at, category').order('created_at', { ascending: false }).limit(limit),
-                supabase.from('votes').select('id, nomination_id, voter_id, created_at').order('created_at', { ascending: false }).limit(limit),
-                supabase.from('categories').select('id, name, created_at').order('created_at', { ascending: false }).limit(limit),
+                supabase.from('nominations').select('id, nominee_name, nominator_email, created_at, category').eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__).order('created_at', { ascending: false }).limit(limit),
+                supabase.from('votes').select('id, nomination_id, voter_id, created_at').eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__).order('created_at', { ascending: false }).limit(limit),
+                supabase.from('award_cycle_categories').select('id, name, created_at').eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__).order('created_at', { ascending: false }).limit(limit),
             ]);
 
             const events = [];
@@ -761,9 +761,9 @@ navItems.forEach(item => {
         try {
             const limit = 50;
             const [{ data: noms }, { data: vts }, { data: cats }] = await Promise.all([
-                supabase.from('nominations').select('id, nominee_name, nominator_email, created_at, category').order('created_at', { ascending: false }).limit(limit),
-                supabase.from('votes').select('id, nomination_id, created_at').order('created_at', { ascending: false }).limit(limit),
-                supabase.from('categories').select('id, name, created_at').order('created_at', { ascending: false }).limit(limit),
+                supabase.from('nominations').select('id, nominee_name, nominator_email, created_at, category').eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__).order('created_at', { ascending: false }).limit(limit),
+                supabase.from('votes').select('id, nomination_id, created_at').eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__).order('created_at', { ascending: false }).limit(limit),
+                supabase.from('award_cycle_categories').select('id, name, created_at').eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__).order('created_at', { ascending: false }).limit(limit),
             ]);
 
             const events = [];
@@ -964,9 +964,9 @@ navItems.forEach(item => {
                 var id = e.target.getAttribute('data-id');
                 var visible = e.target.checked;
                 var { error } = await supabase
-                    .from('categories')
+                    .from('award_cycle_categories')
                     .update({ visible: visible })
-                    .eq('id', id);
+                    .eq('id', id).eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__);
                 if (error) {
                     console.error('Failed to update visibility', error);
                     e.target.checked = !visible;
@@ -983,9 +983,9 @@ navItems.forEach(item => {
                 var id = e.target.getAttribute('data-id');
                 var newOrder = parseInt(e.target.value, 10) || 0;
                 var { error } = await supabase
-                    .from('categories')
+                    .from('award_cycle_categories')
                     .update({ display_order: newOrder })
-                    .eq('id', id);
+                    .eq('id', id).eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__);
                 if (error) console.error('Failed to update display order', error);
             };
         }
@@ -1640,6 +1640,7 @@ $$ LANGUAGE plpgsql;
         let { data: nominations, error } = await supabase
             .from('nominations')
             .select('*')
+            .eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__)
             .eq('category', categoryName);
 
         if (error || !nominations) {
@@ -1759,7 +1760,7 @@ $$ LANGUAGE plpgsql;
                 // Update stage to 'finalist' for selected, and keep others as 'nominated'
                 try {
                     // First set all nominations in this category to 'nominated' (reset)
-                    await supabase.from('nominations').update({ stage: 'nominated' }).eq('category', categoryName);
+                    await supabase.from('nominations').update({ stage: 'nominated' }).eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__).eq('category', categoryName);
                     // Then set selected to 'finalist'
                     await supabase.from('nominations').update({ stage: 'finalist' }).in('id', selectedIds);
                     alert('Finalists advanced successfully!');
@@ -1814,6 +1815,7 @@ $$ LANGUAGE plpgsql;
                             const { data: refreshedNominations, error: refreshError } = await supabase
                                 .from('nominations')
                                 .select('*')
+                                .eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__)
                                 .eq('category', categoryName);
                             if (refreshError) throw refreshError;
 
@@ -1865,9 +1867,9 @@ $$ LANGUAGE plpgsql;
                     const ids = btn.getAttribute('data-ids').split(',').map(Number);
                     const name = btn.getAttribute('data-name');
                     if (!confirm(`Disqualify "${name}"? This will set stage to 'disqualified'.`)) return;
-                    await supabase.from('nominations').update({ stage: 'disqualified' }).in('id', ids);
+                    await supabase.from('nominations').update({ stage: 'disqualified' }).eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__).in('id', ids);
                     // Refresh step2
-                    const updatedNominations = await supabase.from('nominations').select('*').eq('category', categoryName);
+                    const updatedNominations = await supabase.from('nominations').select('*').eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__).eq('category', categoryName);
                     // Rebuild groups (quickly)
                     const newGroups = {};
                     (updatedNominations.data || []).forEach(nom => {
@@ -2665,6 +2667,7 @@ async function sendInvitationsToFinalists() {
         const { data: finalists, error: fetchErr } = await supabase
             .from('nominations')
             .select('id, nominee_name, nominee_email, category, nominee_phone')
+            .eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__)
             .eq('stage', 'finalist');
 
         if (fetchErr || !finalists || finalists.length === 0) {
@@ -2678,6 +2681,7 @@ async function sendInvitationsToFinalists() {
         const { error: updateErr } = await supabase
             .from('nominations')
             .update({ finalized_at: new Date().toISOString() })
+            .eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__)
             .eq('stage', 'finalist');
 
         if (updateErr) {
