@@ -2816,7 +2816,7 @@ async function adminMergeRequest(method, body) {
     if (!data?.success) throw new Error(data?.error || 'The merge request could not be completed.');
     return data;
 }
-async async async function loadNominationMergeHistoryPanel() {
+async function loadNominationMergeHistoryPanel() {
     const summary = document.getElementById('nomination-merge-status-summary');
     const history = document.getElementById('nomination-merge-history-list');
     const countLabel = document.getElementById('nomination-merge-history-count');
@@ -2891,7 +2891,8 @@ async async async function loadNominationMergeHistoryPanel() {
         if (countLabel) countLabel.textContent = 'Load failed';
     }
 }
-function showNominationMergeHistory() {
+
+async function showNominationMergeHistory() {
     document.getElementById('modal-title').textContent = 'Nomination Merge History';
     document.getElementById('modal-subtitle').textContent = 'Audited administrator actions';
     document.getElementById('modal-data').innerHTML = '<p>Loading merge history…</p>';
@@ -2909,8 +2910,11 @@ function showNominationMergeHistory() {
         document.getElementById('modal-data').innerHTML = rows.length ? rows.map(item =>
             '<div style="border:1px solid var(--border-color);border-radius:8px;padding:12px;margin-bottom:10px;">' +
             '<strong>Merge #' + escapeHTML(item.id) + '</strong> · Primary #' + escapeHTML(item.primary_nomination_id) +
+            '<div style="font-size:12px;color:var(--text-muted);margin-top:5px;">Primary nominee: ' +
+            escapeHTML((window.__NOMINATIONS_MAP__ || {})[item.primary_nomination_id]?.nominee_name || 'Name unavailable') + '</div>' +
             '<div style="font-size:12px;color:var(--text-muted);margin-top:5px;">Duplicates: ' +
-            escapeHTML((item.duplicate_nomination_ids || []).join(', ')) + '</div>' +
+            escapeHTML((item.duplicate_nomination_ids || []).map(id => '#' + id + ' ' +
+                ((window.__NOMINATIONS_MAP__ || {})[id]?.nominee_name || 'Name unavailable')).join(' · ')) + '</div>' +
             '<div style="font-size:12px;margin-top:5px;">Reason: ' + escapeHTML(item.merge_reason || 'Not recorded') + '</div>' +
             '<div style="font-size:12px;color:var(--text-muted);margin-top:5px;">' +
             escapeHTML(item.performed_at ? new Date(item.performed_at).toLocaleString() : '') +
@@ -2927,6 +2931,7 @@ function showNominationMergeHistory() {
             '<p style="color:#b45309;">' + escapeHTML(error.message) + '</p>';
     }
 }
+
 async function showNomineeGroupDetail(groupIndex) {
     const group = (window.__nomineeTrackingGroups || [])[Number(groupIndex)];
     if (!group) return;
