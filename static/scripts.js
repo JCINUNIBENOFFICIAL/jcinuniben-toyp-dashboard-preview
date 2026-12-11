@@ -853,7 +853,7 @@ navItems.forEach(item => {
         if (emptyState) emptyState.classList.add('hidden');
 
         // Build query – try ordering by display_order, fallback to created_at
-        let query = supabase.from('categories').select('*');
+        let query = supabase.from('award_cycle_categories').select('*').eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__);
         try {
             const { data: test, error: testErr } = await supabase
                 .from('categories')
@@ -1069,7 +1069,7 @@ navItems.forEach(item => {
     async function loadFinalists() {
         // Fetch categories and finalists
         const [{ data: categories, error: catErr }, finalistResult, approvedResult] = await Promise.all([
-            supabase.from('categories').select('*').order('display_order', { ascending: true }),
+            supabase.from('award_cycle_categories').select('*').eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__).order('display_order', { ascending: true }),
             fetchAllRows(() => supabase.from('nominations').select('*').eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__).eq('stage', 'finalist').order('id', { ascending: true }))
                 .then(data => ({ data, error: null }))
                 .catch(error => ({ data: null, error })),
