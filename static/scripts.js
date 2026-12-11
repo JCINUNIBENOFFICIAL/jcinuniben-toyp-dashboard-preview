@@ -1148,8 +1148,18 @@ navItems.forEach(item => {
             finalizeBtn.title = allReady ? 'Lock finalists and send notifications' : 'Not all categories have finalists yet.';
         }
 
+        // Bind finalist actions whenever the dynamically injected view is rendered.
+        const sendButton = document.getElementById('send-invitations-btn');
+        if (sendButton) {
+            sendButton.onclick = sendInvitationsToFinalists;
+            sendButton.disabled = finalistList.length === 0;
+            sendButton.title = finalistList.length ? 'Send invitations to eligible finalists in the active year.' : 'There are no active-year finalists to invite.';
+        }
+        if (finalizeBtn) finalizeBtn.onclick = finalizeAndNotify;
+
         // Refresh button
-        document.getElementById('refresh-finalists')?.addEventListener('click', loadFinalists);
+        const refreshButton = document.getElementById('refresh-finalists');
+        if (refreshButton) refreshButton.onclick = loadFinalists;
     }
 
 async function loadResults() {
@@ -2470,15 +2480,20 @@ async function sendInvitationsToFinalists() {
         return;
     }
 
-    if (!finalists || finalists.length === 0) {
-        alert('No finalists found.');
+    const eligibleFinalists = (finalists || []).filter(nominee =>
+        !nominee.merged_into_id && String(nominee.nominee_email || '').trim()
+    );
+    if (!eligibleFinalists.length) {
+        alert('No unmerged finalists with email addresses were found in the active award year.');
         return;
     }
+    if (!window.confirm('Send invitation emails to ' + eligibleFinalists.length + ' finalist record(s) in TOYP ' +
+        (window.__ACTIVE_AWARD_CYCLE__?.year || '') + '? This will send real emails.')) return;
 
     // Group by nominee name to avoid duplicates
     const uniqueNominees = new Map();
-    finalists.forEach(nom => {
-        const key = nom.nominee_name.trim().toLowerCase().replace(/\s+/g, ' ');
+    eligibleFinalists.forEach(nom => {
+        const key = String(nom.nominee_name || '').trim().toLowerCase().replace(/\s+/g, ' ');
         if (!uniqueNominees.has(key)) {
             uniqueNominees.set(key, {
                 id: nom.id,
@@ -2516,73 +2531,65 @@ async function sendInvitationsToFinalists() {
 }
 
     async function finalizeAndNotify() {
-        if (!confirm('Are you sure? This will LOCK all current finalists and send emails to their email addresses. This cannot be undone.')) return;
+        if (!window.__ACTIVE_AWARD_CYCLE_ID__ || !window.__ACTIVE_AWARD_CYCLE__) { alert('The active award year is not loaded. Refresh before finalizing.'); return; }
+        if (!(await allCategoriesHaveFinalists())) { alert('Finalization is not ready: every official category must have at least one unmerged finalist in the active year.'); return; }
+        if (!confirm('Are you sure? This will LOCK all current finalists in TOYP ' + window.__ACTIVE_AWARD_CYCLE__.year + ' and send their official nominee invitations. This cannot be undone.')) return;
 
-    const finalizeBtn = document.getElementById('finalize-notify-btn');
-    finalizeBtn.disabled = true;
-    finalizeBtn.innerHTML = '<i class="bx bx-loader-alt bx-spin"></i> Finalizing...';
-
-    try {
-        // 1. Fetch all current finalists
-        const { data: finalists, error: fetchErr } = await supabase
-            .from('nominations')
-            .select('id, nominee_name, nominee_email, category, nominee_phone')
-            .eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__)
-            .eq('stage', 'finalist');
-
-        if (fetchErr || !finalists || finalists.length === 0) {
-            alert('No finalists to finalize.');
-            finalizeBtn.disabled = false;
-            finalizeBtn.innerHTML = '<i class="bx bx-lock-alt"></i> Finalize & Notify';
-            return;
+        const finalizeBtn = document.getElementById('finalize-notify-btn');
+        if (finalizeBtn) {
+            finalizeBtn.disabled = true;
+            finalizeBtn.innerHTML = '<i class="bx bx-loader-alt bx-spin"></i> Finalizing...';
         }
 
-        // 2. Lock finalists (set finalized_at)
-        const { error: updateErr } = await supabase
-            .from('nominations')
-            .update({ finalized_at: new Date().toISOString() })
-            .eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__)
-            .eq('stage', 'finalist');
+        try {
+            const { data: finalists, error: fetchErr } = await supabase
+                .from('nominations')
+                .select('id, nominee_name, nominee_email, category, nominee_phone')
+                .eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__)
+                .eq('stage', 'finalist')
+                .is('merged_into_id', null);
 
-        if (updateErr) {
-            alert('Failed to lock finalists: ' + updateErr.message);
-            finalizeBtn.disabled = false;
-            finalizeBtn.innerHTML = '<i class="bx bx-lock-alt"></i> Finalize & Notify';
-            return;
+            if (fetchErr) throw fetchErr;
+            if (!finalists?.length) {
+                alert('No finalists to finalize.');
+                return;
+            }
+
+            const { error: updateErr } = await supabase
+                .from('nominations')
+                .update({ finalized_at: new Date().toISOString() })
+                .eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__)
+                .eq('stage', 'finalist')
+                .is('merged_into_id', null);
+            if (updateErr) throw updateErr;
+
+            let successCount = 0;
+            let failCount = 0;
+            const results = [];
+            for (const finalist of finalists) {
+                const result = await sendInvitationToNominee(finalist.id);
+                if (result.success) successCount++;
+                else failCount++;
+                results.push({ name: finalist.nominee_name, email: finalist.nominee_email, ...result });
+                await new Promise(resolve => setTimeout(resolve, 1000));
+            }
+
+            alert(`Finalists finalized. Invitations sent: ${successCount}. Failed: ${failCount}. See console for details.`);
+            console.log('Finalist invitation results:', results);
+            showWhatsAppPanel(finalists);
+        } catch (err) {
+            console.error('Finalization error', err);
+            alert('Finalization or invitation processing failed: ' + (err.message || 'Unknown error'));
+        } finally {
+            if (finalizeBtn) {
+                finalizeBtn.disabled = false;
+                finalizeBtn.innerHTML = '<i class="bx bx-lock-alt"></i> Finalize & Notify';
+            }
+            loadFinalists();
         }
-
-        // 3. Call the edge function with the finalists list
-        const { data: response, error: fnErr } = await supabase.functions.invoke('send-finalist-emails', {
-            body: { finalists }
-        });
-
-        if (fnErr) {
-            console.error('Edge function error:', fnErr);
-            alert('Finalists locked, but account creation/email sending failed. Check console.');
-        } else {
-            const results = response?.results || [];
-            const successCount = response?.summary?.successful || 0;
-            const total = finalists.length;
-            alert(`✅ Finalized! ${successCount}/${total} accounts created and notified.`);
-            // Optionally show detailed results in console
-            console.log('Detailed results:', results);
-        }
-
-        // 4. Show WhatsApp panel (optional)
-        showWhatsAppPanel(finalists);
-
-    } catch (err) {
-        console.error('Finalization error', err);
-        alert('An unexpected error occurred.');
-    } finally {
-        finalizeBtn.disabled = true;
-        finalizeBtn.innerHTML = '<i class="bx bx-check"></i> Finalized';
-        loadFinalists();
     }
-}
 
-
-    function showWhatsAppPanel(finalists) {
+        function showWhatsAppPanel(finalists) {
         const panel = document.getElementById('whatsapp-panel');
         if (!panel) return;
         panel.style.display = 'block';
@@ -2892,8 +2899,12 @@ async function loadNominationMergeHistoryPanel() {
             return;
         }
 
-        const auditRows = result.data || [];
-        if (countLabel) countLabel.textContent = auditRows.length + ' recorded action(s)';
+        const activeIds = new Set(nominations.map(record => Number(record.id)));
+        const auditRows = (result.data || []).filter(item =>
+            activeIds.has(Number(item.primary_nomination_id)) ||
+            (item.duplicate_nomination_ids || []).some(id => activeIds.has(Number(id)))
+        );
+        if (countLabel) countLabel.textContent = auditRows.length + ' recorded action(s) in this year';
         if (!auditRows.length) {
             history.innerHTML = '<p style="padding:12px;background:var(--bg-slate);border-radius:8px;color:var(--text-muted);font-size:13px;">No merge actions have been recorded yet.</p>';
             return;
