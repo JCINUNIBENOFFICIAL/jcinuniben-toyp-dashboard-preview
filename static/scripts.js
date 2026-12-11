@@ -460,6 +460,46 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
     const contentArea = document.getElementById('content-area');
     const navItems = document.querySelectorAll('.nav-item');
+    async function ensureActiveAwardCycle() {
+        const { data, error } = await supabase.from('award_cycles')
+            .select('id,year,name,status,nominations_open,voting_open,nominations_start_at,nominations_end_at,voting_start_at,voting_end_at')
+            .eq('status', 'active').single();
+        if (error) throw error;
+        window.__ACTIVE_AWARD_CYCLE__ = data;
+        window.__ACTIVE_AWARD_CYCLE_ID__ = data.id;
+        const yearSelector = document.getElementById('active-award-year-selector');
+        if (yearSelector) {
+            const { data: cycles, error: cyclesError } = await supabase.from('award_cycles')
+                .select('id,year,status').order('year', { ascending: false });
+            if (cyclesError) throw cyclesError;
+            yearSelector.innerHTML = (cycles || []).map(cycle =>
+                '<option value="' + cycle.id + '"' + (cycle.id === data.id ? ' selected' : '') + '>' +
+                'TOYP ' + cycle.year + (cycle.id === data.id ? ' (Active)' : ' (Inactive)') + '</option>'
+            ).join('');
+            yearSelector.disabled = false;
+            yearSelector.onchange = async () => {
+                const nextCycleId = yearSelector.value;
+                if (!nextCycleId || nextCycleId === window.__ACTIVE_AWARD_CYCLE_ID__) return;
+                const label = yearSelector.options[yearSelector.selectedIndex]?.text || 'selected year';
+                if (!window.confirm('Make ' + label.replace(/ \\((Active|Inactive)\\)$/, '') + ' the active award year? All other years will become inactive. Existing records will be preserved.')) {
+                    yearSelector.value = window.__ACTIVE_AWARD_CYCLE_ID__;
+                    return;
+                }
+                yearSelector.disabled = true;
+                try {
+                    const { data: switchedId, error: switchError } = await supabase.rpc('set_active_award_cycle', { p_cycle_id: nextCycleId });
+                    if (switchError) throw switchError;
+                    if (switchedId !== nextCycleId) throw new Error('The database did not confirm the selected year.');
+                    window.location.reload();
+                } catch (switchError) {
+                    alert('Could not switch the active award year: ' + switchError.message);
+                    yearSelector.value = window.__ACTIVE_AWARD_CYCLE_ID__;
+                    yearSelector.disabled = false;
+                }
+            };
+        }
+        return data;
+    }
     const modal = document.getElementById('detailsModal');
     // voting timer logic
     let timerInterval;
@@ -560,6 +600,13 @@ document.addEventListener('DOMContentLoaded', async () => {
             document.getElementById('voting-timer').textContent = "00:00:00";
         }
     });
+
+    try { await ensureActiveAwardCycle(); }
+    catch (cycleError) {
+        console.error('No active award cycle could be loaded:', cycleError);
+        contentArea.innerHTML = '<div class="card"><h3>Award cycle unavailable</h3><p>The dashboard cannot safely load year-specific records until an active award cycle is configured.</p></div>';
+        return;
+    }
 
     // Default View
     await loadOverview();
@@ -3136,6 +3183,7 @@ if (e.target.id === 'save-finalist-details-btn') {
         const { error: nameErr } = await supabase
             .from('nominations')
             .update({ nominee_name: newName })
+            .eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__)
             .in('id', ids);
         if (nameErr) throw nameErr;
 
@@ -3154,6 +3202,7 @@ if (e.target.id === 'save-finalist-details-btn') {
             const { error: contactErr } = await supabase
                 .from('nominations')
                 .update(updatePayload)
+                .eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__)
                 .in('id', ids);
             if (contactErr) throw contactErr;
         }
@@ -3235,7 +3284,7 @@ if (e.target.id === 'save-finalist-details-btn') {
         if (e.target.classList.contains('remove-finalist-btn')) {
             const ids = e.target.getAttribute('data-ids').split(',').map(Number);
             if (!confirm('Remove these finalists? Stage will revert to nominated.')) return;
-            await supabase.from('nominations').update({ stage: 'nominated' }).in('id', ids);
+            await supabase.from('nominations').update({ stage: 'nominated' }).eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__).in('id', ids);
             loadFinalists();
             return;
         }
