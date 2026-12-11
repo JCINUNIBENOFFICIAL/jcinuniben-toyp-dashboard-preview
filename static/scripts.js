@@ -884,7 +884,7 @@ navItems.forEach(item => {
         let categoryCountsAvailable = true;
         try {
             const allNominations = await fetchAllRows(() =>
-                supabase.from('nominations').select('category')
+                supabase.from('nominations').select('category').eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__)
             );
             allNominations.forEach(nom => {
                 const rawCategory = String(nom.category || '').trim();
@@ -1070,10 +1070,10 @@ navItems.forEach(item => {
         // Fetch categories and finalists
         const [{ data: categories, error: catErr }, finalistResult, approvedResult] = await Promise.all([
             supabase.from('categories').select('*').order('display_order', { ascending: true }),
-            fetchAllRows(() => supabase.from('nominations').select('*').eq('stage', 'finalist').order('id', { ascending: true }))
+            fetchAllRows(() => supabase.from('nominations').select('*').eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__).eq('stage', 'finalist').order('id', { ascending: true }))
                 .then(data => ({ data, error: null }))
                 .catch(error => ({ data: null, error })),
-            supabase.from('finalists').select('id', { count: 'exact', head: true })
+            supabase.from('finalists').select('id', { count: 'exact', head: true }).eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__)
         ]);
 
         if (catErr) console.error('Failed to load categories', catErr);
@@ -1103,7 +1103,8 @@ navItems.forEach(item => {
                     const { count } = await supabase
                         .from('nominations')
                         .select('*', { count: 'exact', head: true })
-                        .eq('category', cat.name);
+                        .eq('category', cat.name)
+                        .eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__);
                     nomineeCount = count || 0;
                 } catch (e) { /* ignore */ }
 
@@ -1164,8 +1165,9 @@ async function loadResults() {
         const [nominees, categories, summaryResult] = await Promise.all([
             fetchAllRows(() => supabase.from('nominations')
                 .select('id, nominee_name, category, status, ready_for_voting')
-                .eq('ready_for_voting', true)),
-            fetchAllRows(() => supabase.from('categories').select('name')),
+                 .eq('ready_for_voting', true)
+                .eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__)),
+            fetchAllRows(() => supabase.from('award_cycle_categories').select('name').eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__)),
             fetchCombinedAdminVotingSummary()
         ]);
         if (summaryResult.error || !summaryResult.data) {
@@ -2235,14 +2237,15 @@ function openEditFinalistModal(name, ids) {
 
     async function allCategoriesHaveFinalists() {
         const { data: categories, error } = await supabase
-            .from('categories')
-            .select('name');
+            .from('award_cycle_categories')
+            .select('name').eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__);
         if (error || !categories) return false;
 
         for (const cat of categories) {
             const { count, error: countErr } = await supabase
                 .from('nominations')
                 .select('*', { count: 'exact', head: true })
+                .eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__)
                 .eq('stage', 'finalist')
                 .eq('category', cat.name);
             if (countErr || (count || 0) === 0) return false;
@@ -2259,6 +2262,7 @@ function openEditFinalistModal(name, ids) {
         const { data: allNoms, error } = await supabase
             .from('nominations')
             .select('*')
+            .eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__)
             .order('created_at', { ascending: false })
             .limit(10000);
 
@@ -2405,8 +2409,8 @@ function openEditFinalistModal(name, ids) {
 
     try {
         const { data: categories, error } = await supabase
-            .from('categories')
-            .select('name')
+            .from('award_cycle_categories')
+            .select('name').eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__)
             .order('display_order', { ascending: true });
 
         // Keep the existing options if the categories table is empty or unavailable.
