@@ -856,8 +856,8 @@ navItems.forEach(item => {
         let query = supabase.from('award_cycle_categories').select('*').eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__);
         try {
             const { data: test, error: testErr } = await supabase
-                .from('categories')
-                .select('display_order')
+                .from('award_cycle_categories')
+                .select('display_order').eq('cycle_id', window.__ACTIVE_AWARD_CYCLE_ID__)
                 .limit(1);
             if (!testErr) {
                 query = query.order('display_order', { ascending: true });
